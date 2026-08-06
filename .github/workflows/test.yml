@@ -58,6 +58,8 @@ jobs:
             echo "::error::Token introspection reports the token is not active"
             exit 1
           fi
+          # Brief pause before exercising the token further.
+          sleep 5
       - name: Verify env exported
         shell: bash
         run: |
