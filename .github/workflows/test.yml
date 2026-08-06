@@ -54,3 +54,51 @@ jobs:
             exit 1
           fi
           echo "OIDC exchange succeeded and env vars were exported."
+      - name: List VCR repositories via the REST API (no CLI)
+        shell: bash
+        env:
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${VERCEL_PROJECT_ID:-}" ]]; then
+            echo "::error::VERCEL_PROJECT_ID repository variable is not set; it is required to scope 'vcr ls'."
+            exit 1
+          fi
+
+          # Reproduces `vc vcr ls` (list Vercel Container Registry repositories)
+          # by calling the same REST endpoint the CLI uses, authenticated only
+          # with the VERCEL_TOKEN / VERCEL_ORG_ID the action exported.
+          status=$(curl -sS -o repos.json -w '%{http_code}' -G \
+            --retry 3 --retry-connrefused --max-time 30 \
+            -H "Authorization: Bearer $VERCEL_TOKEN" \
+            --data-urlencode "teamId=$VERCEL_ORG_ID" \
+            --data-urlencode "projectId=$VERCEL_PROJECT_ID" \
+            "https://api.vercel.com/v1/vcr/repository" || true)
+          echo "HTTP $status"
+          cat repos.json; echo
+          if [[ "$status" != "200" ]]; then
+            echo "::error::VCR repository list request failed (HTTP $status)"
+            exit 1
+          fi
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: List VCR repositories via the Vercel CLI
+        shell: bash
+        env:
+          VERCEL_PROJECT_ID: ${{ vars.VERCEL_PROJECT_ID }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${VERCEL_PROJECT_ID:-}" ]]; then
+            echo "::error::VERCEL_PROJECT_ID repository variable is not set; it is required to scope 'vcr ls'."
+            exit 1
+          fi
+
+          # Install the Vercel CLI (provides both `vc` and `vercel` binaries).
+          npm install -g vercel@latest
+          vc --version
+
+          # VERCEL_TOKEN + VERCEL_ORG_ID (from the action) plus VERCEL_PROJECT_ID
+          # authenticate and scope the CLI with no interactive login.
+          vc vcr ls
