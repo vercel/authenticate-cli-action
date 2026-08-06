@@ -1,0 +1,90 @@
+name: 'Authenticate Vercel CLI'
+description: 'Exchange a GitHub OIDC token for a Vercel CLI access token.'
+author: 'Vercel'
+branding:
+  icon: 'key'
+  color: 'black'
+
+inputs:
+  team:
+    description: 'Vercel team ID (e.g., "team_123…"). Exported as VERCEL_ORG_ID, which the Vercel CLI requires to be a canonical team ID, not a slug.'
+    required: true
+  audience:
+    description: "Custom audience to use (must match your Vercel team's OIDC policy)"
+    required: false
+  policy:
+    description: "OIDC policy ID to use (disambiguates when more than one of your team's policies could match the OIDC token)"
+    required: false
+
+runs:
+  using: composite
+  steps:
+    - name: Exchange GitHub OIDC token for Vercel access token
+      shell: bash
+      env:
+        VERCEL_APP_ID: cl_HYyOPBNtFMfHhaUn9L4QPfTZz6TP47bp
+        TEAM: ${{ inputs.team }}
+        AUDIENCE: ${{ inputs.audience }}
+        POLICY_ID: ${{ inputs.policy }}
+      run: |
+        set -euo pipefail
+
+        if [[ -z "${ACTIONS_ID_TOKEN_REQUEST_URL:-}" || -z "${ACTIONS_ID_TOKEN_REQUEST_TOKEN:-}" ]]; then
+          echo "::error::OIDC environment variables are missing. The calling job needs \"permissions: id-token: write\"."
+          exit 1
+        fi
+
+        # VERCEL_ORG_ID is consumed by the Vercel CLI, which requires a canonical
+        # team ID (the token exchange itself would also accept a slug, but the CLI
+        # silently drops a non-"team_" value and scopes to the personal account).
+        if [[ "${TEAM:-}" != team_* ]]; then
+          echo "::error::The \"team\" input must be a canonical Vercel team ID (looks like \"team_…\"), not a slug. It is exported as VERCEL_ORG_ID, which the Vercel CLI requires to be a team ID. Find it on your team's General settings page."
+          exit 1
+        fi
+
+        # Suitable for the two responses below (GitHub OIDC, Vercel token
+        # exchange) where the value cannot contain escaped quotes.
+        json_field() {
+          tr -d '\n\r\t' | sed -nE "s/.*\"$1\" *: *\"([^\"]*)\".*/\1/p"
+        }
+
+        audience_args=()
+        if [[ -n "${AUDIENCE:-}" ]]; then
+          audience_args=(--data-urlencode "audience=$AUDIENCE")
+        fi
+
+        oidc_token=$(curl -sS -f -G \
+          --retry 3 --retry-connrefused --max-time 30 \
+          -H "Authorization: bearer $ACTIONS_ID_TOKEN_REQUEST_TOKEN" \
+          ${audience_args[@]+"${audience_args[@]}"} \
+          "$ACTIONS_ID_TOKEN_REQUEST_URL" \
+          | json_field value)
+        if [[ -z "$oidc_token" || "$oidc_token" == "null" ]]; then
+          echo "::error::Failed to obtain GitHub OIDC ID token"
+          exit 1
+        fi
+        echo "::add-mask::$oidc_token"
+
+        policy_args=()
+        if [[ -n "${POLICY_ID:-}" ]]; then
+          policy_args=(--data-urlencode "policy_id=$POLICY_ID")
+        fi
+
+        access_token=$(curl -sS -f -X POST https://api.vercel.com/login/oauth/token \
+          --retry 3 --retry-connrefused --max-time 30 \
+          --data "grant_type=urn:ietf:params:oauth:grant-type:token-exchange" \
+          --data "client_id=$VERCEL_APP_ID" \
+          --data "subject_token_type=urn:ietf:params:oauth:token-type:id_token" \
+          --data "requested_token_type=urn:ietf:params:oauth:token-type:access_token" \
+          --data-urlencode "team_id_or_slug=$TEAM" \
+          ${policy_args[@]+"${policy_args[@]}"} \
+          --data-urlencode "subject_token=$oidc_token" \
+          | json_field access_token)
+        if [[ -z "$access_token" || "$access_token" == "null" ]]; then
+          echo "::error::Failed to exchange OIDC token for Vercel access token"
+          exit 1
+        fi
+        echo "::add-mask::$access_token"
+
+        echo "VERCEL_TOKEN=$access_token" >> "$GITHUB_ENV"
+        echo "VERCEL_ORG_ID=$TEAM" >> "$GITHUB_ENV"
