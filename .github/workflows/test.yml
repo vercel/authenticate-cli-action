@@ -41,6 +41,23 @@ jobs:
           team: ${{ vars.VERCEL_ORG_ID }}
           audience: https://github.com/vercel
           policy: ${{ matrix.policy }}
+      - name: Introspect the access token
+        shell: bash
+        run: |
+          set -euo pipefail
+          # RFC 7662 token introspection. No client credentials are required;
+          # the token is posted as a form field. Unknown/expired tokens still
+          # return HTTP 200 with {"active": false}, so inspect the body.
+          curl -sS -X POST "https://api.vercel.com/login/oauth/token/introspect" \
+            --retry 3 --retry-connrefused --max-time 30 \
+            -H "Content-Type: application/x-www-form-urlencoded" \
+            --data-urlencode "token=$VERCEL_TOKEN" \
+            -o introspection.json -w 'HTTP %{http_code}\n'
+          jq . introspection.json
+          if [[ "$(jq -r '.active' introspection.json)" != "true" ]]; then
+            echo "::error::Token introspection reports the token is not active"
+            exit 1
+          fi
       - name: Verify env exported
         shell: bash
         run: |
