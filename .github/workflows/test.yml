@@ -17,8 +17,6 @@ permissions:
 env:
   VERCEL_API: https://api.vercel.com
   VCR_REGISTRY: vcr.vercel.com
-  # Preview build of the Vercel CLI under test.
-  VERCEL_CLI_TARBALL: https://vercel-agzdgzqyk.vercel.sh/tarballs/vercel.tgz
   # Single lowercase Docker repository name component, per the VCR name schema.
   VCR_REPOSITORY: authenticate-cli-action-e2e
 
@@ -58,6 +56,7 @@ jobs:
       # Unique per matrix leg so the two concurrent jobs never race.
       VCR_TAG: ci-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.slug }}
       SANDBOX_NAME: sbx-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.slug }}
+      SANDBOX_SMOKE_NAME: smoke-${{ github.run_id }}-${{ github.run_attempt }}-${{ matrix.slug }}
     steps:
       - uses: actions/checkout@v5
       - name: Exchange OIDC token for Vercel access token
@@ -131,8 +130,45 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          npm install -g "$VERCEL_CLI_TARBALL"
+          npm install -g vercel@latest --registry=https://registry.npmjs.org
           vc --version
+
+      - name: Create a sandbox with the default image
+        id: sandbox-smoke-create
+        shell: bash
+        run: |
+          set -euo pipefail
+          vc --scope "$VERCEL_ORG_ID" sandbox create \
+            --project "$VERCEL_PROJECT_ID" \
+            --name "$SANDBOX_SMOKE_NAME" \
+            --non-persistent --timeout 5m
+
+      - name: List sandboxes and execute a command
+        shell: bash
+        run: |
+          set -euo pipefail
+          vc --scope "$VERCEL_ORG_ID" sandbox list \
+            --project "$VERCEL_PROJECT_ID" \
+            --name-prefix "$SANDBOX_SMOKE_NAME" | tee sandbox-list.stdout
+          grep -Fq "$SANDBOX_SMOKE_NAME" sandbox-list.stdout
+
+          # Assert the output: the CLI wrapper can hide a remote nonzero exit.
+          vc --scope "$VERCEL_ORG_ID" sandbox exec \
+            --project "$VERCEL_PROJECT_ID" "$SANDBOX_SMOKE_NAME" \
+            -- /bin/sh -c 'printf "sandbox-smoke-ok\\n"; uname -m' \
+            | tee sandbox-smoke.stdout
+          grep -qx 'sandbox-smoke-ok' sandbox-smoke.stdout
+          grep -qx 'x86_64' sandbox-smoke.stdout
+
+      - name: Stop and remove the smoke sandbox
+        if: ${{ always() && (steps.sandbox-smoke-create.outcome == 'success' || steps.sandbox-smoke-create.outcome == 'failure') }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          vc --scope "$VERCEL_ORG_ID" sandbox stop \
+            --project "$VERCEL_PROJECT_ID" "$SANDBOX_SMOKE_NAME"
+          vc --scope "$VERCEL_ORG_ID" sandbox remove \
+            --project "$VERCEL_PROJECT_ID" "$SANDBOX_SMOKE_NAME"
 
       - name: List VCR repositories
         shell: bash
