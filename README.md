@@ -4,6 +4,9 @@ GitHub Action to authenticate the [Vercel CLI](https://vercel.com/docs/cli) in
 GitHub Workflows by exchanging a GitHub OIDC token for a short-lived Vercel CLI
 access token.
 
+This documentation is also available at
+[Authenticate Vercel CLI from CI/CD with OIDC](https://vercel.com/docs/cli/oidc).
+
 ## Usage
 
 In order to use this action, you need to
@@ -16,13 +19,31 @@ In order to use this action, you need to
 ### 1. Create a Vercel CLI OIDC policy
 
 On vercel.com, go to your team's Settings → Build and Deployment →
-[OIDC Policies for CLI Access](https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fsettings%2Fbuild-and-deployment%23oidc-cli-policies&title=OIDC+Policies+for+CLI+Access),
+[OIDC Policies](https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fsettings%2Fbuild-and-deployment%23oidc-cli-policies&title=OIDC+Policies),
 and click "Add" next to "Vercel CLI Policies". You can also
 [open the add-policy form directly](https://vercel.com/d?to=%2F%5Bteam%5D%2F%7E%2Fsettings%2Fbuild-and-deployment%3FaddOidcPolicy%3Dvercel-cli&title=Add+a+Vercel+CLI+OIDC+Policy).
 
 Fill out the form, providing a policy name, choosing a GitHub account and
 repository. You can optionally restrict to a workflow or branch, and customize
-the audience.
+the audience. Then choose the projects and the Vercel CLI commands the policy
+allows.
+
+Or, from a machine where you're signed in to the Vercel CLI, create the policy
+with [`vercel oidc-policies create`](https://vercel.com/docs/cli/oidc-policies#create).
+For example, to let workflows in the `acme/web` repository deploy the `web`
+project:
+
+```bash
+vercel oidc-policies create --name deploy-web \
+  --issuer https://token.actions.githubusercontent.com \
+  --claim aud=https://github.com/acme --claim repository=acme/web \
+  --command deploy \
+  --project web
+```
+
+The `aud` claim is the audience of the GitHub OIDC token. By default, it's the
+URL of the repository owner, such as `https://github.com/acme`. If you set the
+[`audience`](#audience) input, use that value instead.
 
 ### 2. Add a `VERCEL_ORG_ID` repository variable
 
@@ -67,7 +88,8 @@ command runs without prompting you to log in.
 
 > If more than one of your team's OIDC policies could match this workflow, you
 > will receive an error. Pass the policy ID with the `policy` input to
-> disambiguate.
+> disambiguate. Run `vercel oidc-policies list --app vercel-cli` to find your
+> policies' IDs.
 
 ## Inputs
 
