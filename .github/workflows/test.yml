@@ -15,7 +15,6 @@ permissions:
   contents: read
 
 env:
-  VERCEL_API: https://api.vercel.com
   VCR_REGISTRY: vcr.vercel.com
   # Single lowercase Docker repository name component, per the VCR name schema.
   VCR_REPOSITORY: authenticate-cli-action-e2e
@@ -60,25 +59,6 @@ jobs:
           team: ${{ vars.VERCEL_ORG_ID }}
           audience: https://github.com/vercel
           policy: ${{ matrix.policy }}
-      - name: Introspect the access token
-        shell: bash
-        run: |
-          set -euo pipefail
-          # RFC 7662 token introspection. No client credentials are required;
-          # the token is posted as a form field. Unknown/expired tokens still
-          # return HTTP 200 with {"active": false}, so inspect the body.
-          curl -sS -X POST "$VERCEL_API/login/oauth/token/introspect" \
-            --retry 3 --retry-connrefused --max-time 30 \
-            -H "Content-Type: application/x-www-form-urlencoded" \
-            --data-urlencode "token=$VERCEL_TOKEN" \
-            -o introspection.json -w 'HTTP %{http_code}\n'
-          jq . introspection.json
-          if [[ "$(jq -r '.active' introspection.json)" != "true" ]]; then
-            echo "::error::Token introspection reports the token is not active"
-            exit 1
-          fi
-          # Brief pause before exercising the token further.
-          sleep 5
       - name: Verify env exported
         shell: bash
         run: |
@@ -105,6 +85,25 @@ jobs:
           fi
           echo "OIDC exchange succeeded and env vars were exported."
 
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Install the Vercel CLI under test
+        shell: bash
+        run: |
+          set -euo pipefail
+          npm install -g vercel@latest --registry=https://registry.npmjs.org
+          vc --version
+
+      - name: Check the token with the Vercel CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          # The token is an app token without read:user or read:team; whoami
+          # still reports its team.
+          vc whoami
+
       - name: Compose the VCR image reference
         shell: bash
         run: |
@@ -117,23 +116,12 @@ jobs:
           echo "IMAGE_REF=$image_ref" >> "$GITHUB_ENV"
           echo "Image reference: $image_ref"
 
-      - name: Set up Node.js
-        uses: actions/setup-node@v4
-        with:
-          node-version: 22
-      - name: Install the Vercel CLI under test
-        shell: bash
-        run: |
-          set -euo pipefail
-          npm install -g vercel@latest --registry=https://registry.npmjs.org
-          vc --version
-
       - name: Create a sandbox with the default image
         id: sandbox-smoke-create
         shell: bash
         run: |
           set -euo pipefail
-          vc --scope "$VERCEL_ORG_ID" sandbox create \
+          vc sandbox create \
             --project "$VERCEL_PROJECT_ID" \
             --name "$SANDBOX_SMOKE_NAME" \
             --non-persistent --timeout 5m
@@ -142,13 +130,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          vc --scope "$VERCEL_ORG_ID" sandbox list \
+          vc sandbox list \
             --project "$VERCEL_PROJECT_ID" \
             --name-prefix "$SANDBOX_SMOKE_NAME" | tee sandbox-list.stdout
           grep -Fq "$SANDBOX_SMOKE_NAME" sandbox-list.stdout
 
           # Assert the output: the CLI wrapper can hide a remote nonzero exit.
-          vc --scope "$VERCEL_ORG_ID" sandbox exec \
+          vc sandbox exec \
             --project "$VERCEL_PROJECT_ID" "$SANDBOX_SMOKE_NAME" \
             -- /bin/sh -c 'printf "sandbox-smoke-ok\\n"; uname -m' \
             | tee sandbox-smoke.stdout
@@ -160,41 +148,26 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          vc --scope "$VERCEL_ORG_ID" sandbox stop \
+          vc sandbox stop \
             --project "$VERCEL_PROJECT_ID" "$SANDBOX_SMOKE_NAME"
-          vc --scope "$VERCEL_ORG_ID" sandbox remove \
+          vc sandbox remove \
             --project "$VERCEL_PROJECT_ID" "$SANDBOX_SMOKE_NAME"
 
-      - name: List VCR repositories via the REST API
+      - name: List VCR repositories
         shell: bash
         run: |
           set -euo pipefail
-          # Vercel CLI 65.2.0 still fetches /v2/user and /teams/:id for VCR,
-          # even with APP_PRINCIPAL_ENABLED=1. Those requests return 403 for
-          # this token. Call the VCR endpoints with explicit IDs instead.
-          curl -fsS -G --retry 3 --retry-connrefused --max-time 30 \
-            -H "Authorization: Bearer $VERCEL_TOKEN" \
-            --data-urlencode "teamId=$VERCEL_ORG_ID" \
-            --data-urlencode "projectId=$VERCEL_PROJECT_ID" \
-            "$VERCEL_API/v1/vcr/repository" -o repos.json
-          jq . repos.json
+          # VCR builds image refs from the project name, so --project names the
+          # project; resolving the name needs read:project (`project ls`).
+          vc vcr ls --project "$VERCEL_PROJECT_NAME"
 
       - name: Create the VCR repository
         shell: bash
         run: |
           set -euo pipefail
-          # Only a name conflict is expected after the first run.
-          status=$(curl -sS -o create-repo.json -w '%{http_code}' -X POST \
-            --max-time 30 \
-            -H "Authorization: Bearer $VERCEL_TOKEN" \
-            -H "Content-Type: application/json" \
-            --data "$(jq -nc --arg p "$VERCEL_PROJECT_ID" --arg n "$VCR_REPOSITORY" '{projectId:$p,name:$n}')" \
-            "$VERCEL_API/v1/vcr/repository?teamId=$VERCEL_ORG_ID")
-          echo "HTTP $status"
-          jq . create-repo.json
-          if [[ "$status" != "200" && "$status" != "201" && "$status" != "409" ]]; then
-            echo "::error::VCR repository create failed (HTTP $status)"
-            exit 1
+          # The repository persists across runs; create it only the first time.
+          if ! vc vcr inspect "$VCR_REPOSITORY" --project "$VERCEL_PROJECT_NAME"; then
+            vc vcr add "$VCR_REPOSITORY" --project "$VERCEL_PROJECT_NAME"
           fi
 
       - name: Build a minimal image that records the workflow build info
@@ -258,13 +231,9 @@ jobs:
           # image to a VHS drive asynchronously. Only a `ready` image can launch
           # a sandbox.
           for attempt in $(seq 1 30); do
-            if curl -fsS -G --retry 3 --retry-connrefused --max-time 30 \
-                 -H "Authorization: Bearer $VERCEL_TOKEN" \
-                 --data-urlencode "teamId=$VERCEL_ORG_ID" \
-                 --data-urlencode "projectId=$VERCEL_PROJECT_ID" \
-                 "$VERCEL_API/v1/vcr/repository/$VCR_REPOSITORY/tags/$VCR_TAG" \
-                 -o tag.json; then
-              image_status=$(jq -r '.tag.status // "unknown"' tag.json)
+            if vc vcr tag inspect "$VCR_REPOSITORY" "$VCR_TAG" \
+                 --project "$VERCEL_PROJECT_NAME" --json > tag.json; then
+              image_status=$(jq -r '.status // "unknown"' tag.json)
               echo "attempt $attempt: image status = $image_status"
               if [[ "$image_status" == "ready" ]]; then
                 jq . tag.json || cat tag.json
@@ -294,10 +263,9 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          # --scope must precede the `sandbox` subcommand: the CLI forwards it
-          # from its own root args into the sandbox app. A bare "<repo>:<tag>"
-          # image resolves against the project passed as --project.
-          vc --scope "$VERCEL_ORG_ID" sandbox create \
+          # A bare "<repo>:<tag>" image resolves against the project passed as
+          # --project.
+          vc sandbox create \
             --project "$VERCEL_PROJECT_ID" \
             --image "$VCR_REPOSITORY:$VCR_TAG" \
             --name "$SANDBOX_NAME" \
@@ -310,7 +278,7 @@ jobs:
           set -euo pipefail
           # Single-quoted so $(uname -m) is expanded by the sandbox shell, not
           # by the runner.
-          vc --scope "$VERCEL_ORG_ID" sandbox exec \
+          vc sandbox exec \
             --project "$VERCEL_PROJECT_ID" \
             --env PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
             "$SANDBOX_NAME" \
@@ -342,9 +310,9 @@ jobs:
         run: |
           set -euo pipefail
           stop_status=0
-          vc --scope "$VERCEL_ORG_ID" sandbox stop \
+          vc sandbox stop \
             --project "$VERCEL_PROJECT_ID" "$SANDBOX_NAME" || stop_status=$?
-          vc --scope "$VERCEL_ORG_ID" sandbox remove \
+          vc sandbox remove \
             --project "$VERCEL_PROJECT_ID" "$SANDBOX_NAME"
           exit "$stop_status"
 
@@ -354,23 +322,12 @@ jobs:
         run: |
           set -euo pipefail
           # Keeps the shared test repository from accumulating one image per CI run.
-          status=$(curl -sS -o cleanup-tag.json -w '%{http_code}' -G \
-            --retry 3 --retry-connrefused --max-time 30 \
-            -H "Authorization: Bearer $VERCEL_TOKEN" \
-            --data-urlencode "teamId=$VERCEL_ORG_ID" \
-            --data-urlencode "projectId=$VERCEL_PROJECT_ID" \
-            "$VERCEL_API/v1/vcr/repository/$VCR_REPOSITORY/tags/$VCR_TAG")
-          if [[ "$status" == "404" ]]; then
+          if ! vc vcr tag inspect "$VCR_REPOSITORY" "$VCR_TAG" \
+               --project "$VERCEL_PROJECT_NAME" --json > cleanup-tag.json; then
             echo "No image to clean up."
             exit 0
           fi
-          if [[ "$status" != "200" ]]; then
-            cat cleanup-tag.json
-            echo "::error::VCR cleanup lookup failed (HTTP $status)"
-            exit 1
-          fi
-          image_id=$(jq -er '.tag.imageId | select(type == "string" and length > 0)' cleanup-tag.json)
+          image_id=$(jq -er '.imageId | select(type == "string" and length > 0)' cleanup-tag.json)
           echo "Deleting image $image_id"
-          curl -fsS -X DELETE --max-time 30 \
-            -H "Authorization: Bearer $VERCEL_TOKEN" \
-            "$VERCEL_API/v1/vcr/repository/$VCR_REPOSITORY/images/$image_id?teamId=$VERCEL_ORG_ID&projectId=$VERCEL_PROJECT_ID"
+          vc vcr image rm "$VCR_REPOSITORY" "$image_id" \
+            --project "$VERCEL_PROJECT_NAME" --confirm-name "$image_id"
