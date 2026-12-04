@@ -324,6 +324,11 @@ jobs:
           # Keeps the shared test repository from accumulating one image per CI run.
           if ! vc vcr tag inspect "$VCR_REPOSITORY" "$VCR_TAG" \
                --project "$VERCEL_PROJECT_NAME" --json > cleanup-tag.json; then
+            # A successful push means the tag exists, so a failed lookup would leak it.
+            if [[ "${{ steps.vcr-push.outcome }}" == "success" ]]; then
+              echo "::error::Could not look up tag $VCR_TAG, so its image was not deleted"
+              exit 1
+            fi
             echo "No image to clean up."
             exit 0
           fi
